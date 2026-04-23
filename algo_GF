@@ -1,0 +1,2025 @@
+"""
+=============================================================================
+  OPTIMISATION DU TRANSPORT DE VÉHICULES — Usine FlexPen, Oran
+  Algorithme Génétique (AG) — Version Améliorée
+=============================================================================
+  Phase 1 : Pré-traitement et zonage par axe routier (clustering dynamique)
+  Phase 2 : Affectation par Algorithme Génétique — chromosome = permutation
+            de BLOCS-WILAYA (garantie de regroupement par wilaya)
+  Phase 3 : Post-optimisation — classification dépannage / incomplet / complet
+
+  AMÉLIORATIONS v2 :
+  ─────────────────
+  • Cache de fitness (hashage de permutation → évite recalculs)
+  • Initialisation de population diversifiée (greedy coût, greedy taille,
+    greedy axe, aléatoire) pour un meilleur point de départ
+  • Croisement PMX (Partially Mapped Crossover) en complément d'OX
+  • Mutation 3-opt (inversion de segment étendu)
+  • Restart anti-stagnation : injection de diversité si l'AG stagne trop
+  • Parallélisation des zones via ThreadPoolExecutor
+  • Validation exhaustive des données CSV avec rapport d'erreurs détaillé
+  • Logger centralisé (niveaux DEBUG/INFO/WARNING/ERROR)
+  • Métriques enrichies : utilisation mémoire, nb évaluations fitness, etc.
+  • Export JSON étendu avec historique complet et métadonnées run
+  • Rapport HTML optionnel (--html)
+=============================================================================
+"""
+
+import csv
+import json
+import os
+import sys
+import random
+import argparse
+import time
+import unicodedata
+import hashlib
+import logging
+import math
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Dict, List, Optional, Tuple, Set
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  TABLE DES AXES PAR WILAYA (référentiel interne — pas lu dans le CSV coûts)
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+#  Axes : Centre | Est | Ouest | Sud
+#  Source : découpage routier FlexPen Oran (58 wilayas + nouvelles wilayas)
+#  Pour ajouter une wilaya : rajouter une ligne dans ce dictionnaire.
+#  Les noms sont normalisés (sans accents) pour correspondre à normaliser_nom().
+
+AXE_PAR_WILAYA: Dict[str, str] = {
+    "Adrar":                 "Sud",
+    "Chlef":                 "Ouest",
+    "Laghouat":              "Sud",
+    "Oum-El-Bouaghi":        "Est",
+    "Batna":                 "Est",
+    "Bejaia":                "Centre",
+    "Biskra":                "Sud",
+    "Bechar":                "Sud",
+    "Blida":                 "Centre",
+    "Bouira":                "Centre",
+    "Tamanrasset":           "Sud",
+    "Tebessa":               "Est",
+    "Tlemcen":               "Ouest",
+    "Tiaret":                "Ouest",
+    "Tizi-Ouzou":            "Centre",
+    "Alger":                 "Centre",
+    "Djelfa":                "Sud",
+    "Jijel":                 "Est",
+    "Setif":                 "Est",
+    "Saida":                 "Ouest",
+    "Skikda":                "Est",
+    "Sidi-Bel-Abbes":        "Ouest",
+    "Annaba":                "Est",
+    "Guelma":                "Est",
+    "Constantine":           "Est",
+    "Medea":                 "Centre",
+    "Mostaganem":            "Ouest",
+    "Msila":                 "Centre",
+    "Mascara":               "Ouest",
+    "Ouargla":               "Sud",
+    "Oran":                  "Ouest",
+    "El-Bayadh":             "Sud",
+    "Illizi":                "Sud",
+    "Bordj-Bou-Arreridj":   "Centre",
+    "Boumerdes":             "Centre",
+    "El-Tarf":               "Est",
+    "Tindouf":               "Sud",
+    "Tissemsilt":            "Ouest",
+    "El-Oued":               "Sud",
+    "Khenchela":             "Est",
+    "Souk-Ahras":            "Est",
+    "Tipaza":                "Centre",
+    "Mila":                  "Est",
+    "Ain-Defla":             "Ouest",
+    "Naama":                 "Ouest",
+    "Ain-Temouchent":        "Ouest",
+    "Ghardaia":              "Sud",
+    "Relizane":              "Ouest",
+    "El-MGhair":             "Sud",
+    "El-Meniaa":             "Sud",
+    "Ouled-Djellal":         "Sud",
+    "Bordj-Badji-Mokhtar":  "Sud",
+    "Beni-Abbes":            "Sud",
+    "Timimoun":              "Sud",
+    "Touggourt":             "Sud",
+    "Djanet":                "Sud",
+    "In-Salah":              "Sud",
+    "In-Guezzam":            "Sud",
+}
+
+# Axe de repli si la wilaya n'est pas dans la table
+AXE_DEFAUT = "Inconnu"
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  COULEURS TERMINAL
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class Couleurs:
+    def __init__(self, activer: bool = True):
+        tty = hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
+        if not activer or not tty:
+            self.VERT = self.ROUGE = self.JAUNE = self.BLEU = ""
+            self.CYAN = self.GRAS = self.DIM = self.RESET = self.MAGENTA = ""
+        else:
+            self.VERT    = "\033[92m"
+            self.ROUGE   = "\033[91m"
+            self.JAUNE   = "\033[93m"
+            self.BLEU    = "\033[94m"
+            self.CYAN    = "\033[96m"
+            self.MAGENTA = "\033[95m"
+            self.GRAS    = "\033[1m"
+            self.DIM     = "\033[2m"
+            self.RESET   = "\033[0m"
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  LOGGER CENTRALISÉ
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def creer_logger(verbose: bool, fichier_log: Optional[str] = None) -> logging.Logger:
+    """
+    Crée un logger configuré avec handler console et optionnellement fichier.
+    Niveau INFO si verbose, WARNING sinon.
+    """
+    logger = logging.getLogger("flexpen_ag")
+    logger.setLevel(logging.DEBUG)
+    logger.handlers.clear()
+
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%H:%M:%S")
+    sh = logging.StreamHandler(sys.stdout)
+    sh.setLevel(logging.INFO if verbose else logging.WARNING)
+    sh.setFormatter(fmt)
+    logger.addHandler(sh)
+
+    if fichier_log:
+        fh = logging.FileHandler(fichier_log, encoding="utf-8")
+        fh.setLevel(logging.DEBUG)
+        fh.setFormatter(fmt)
+        logger.addHandler(fh)
+
+    return logger
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  1. CONFIGURATION
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@dataclass
+class Config:
+    """Tous les paramètres configurables du modèle."""
+
+    # ── Camion ──
+    capacite_camion: int = 56
+    encombrement: Dict[str, int] = field(default_factory=lambda: {
+        "A": 8, "B": 7, "C": 7, "D": 7,
+    })
+    max_destinations_par_camion: int = 3
+
+    # ── Seuils Phase 3 ──
+    seuil_depannage: int = 2
+    seuil_incomplet: int = 5
+
+    # ── Zonage ──
+    seuil_proximite_km: int = 80
+    axes_adjacents: Dict[str, List[str]] = field(default_factory=lambda: {
+        "Est":    ["Centre"],
+        "Centre": ["Est", "Sud"],
+        "Sud":    ["Centre"],
+        "Ouest":  [],
+    })
+
+    # ── Algorithme Génétique ──
+    ag_taille_population:  int   = 150         # ↑ vs 120
+    ag_nb_generations:     int   = 400         # ↑ vs 300
+    ag_taux_croisement:    float = 0.85
+    ag_taux_mutation_swap: float = 0.20
+    ag_taux_mutation_inv:  float = 0.10
+    ag_taux_mutation_3opt: float = 0.05        # NOUVEAU
+    ag_taille_tournoi:     int   = 5
+    ag_nb_elites:          int   = 10          # ↑ vs 8
+    ag_stagnation_max:     int   = 80          # ↑ vs 60
+    ag_nb_restarts:        int   = 3           # NOUVEAU : restarts anti-stagnation
+    ag_graine:             int   = 42
+    ag_parallele:          bool  = True        # NOUVEAU : parallélisation zones
+    ag_nb_workers:         int   = 4           # NOUVEAU
+
+    # ── Fichiers ──
+    fichier_distances: str = "data/distances.csv"
+    fichier_couts:     str = "data/couts.csv"
+    fichier_demande:   str = "data/demande.csv"
+    dossier_sortie:    str = "resultats"
+
+    # ── Affichage ──
+    verbose:       bool = True
+    couleurs:      bool = True
+    export_html:   bool = False  # NOUVEAU
+    fichier_log:   Optional[str] = None  # NOUVEAU
+
+    def valider(self) -> List[str]:
+        """Valide la cohérence des paramètres. Retourne une liste d'erreurs."""
+        erreurs = []
+        if self.capacite_camion <= 0:
+            erreurs.append(f"capacite_camion doit être > 0 (valeur: {self.capacite_camion})")
+        if not (0 < self.ag_taux_croisement <= 1):
+            erreurs.append(f"ag_taux_croisement doit être dans ]0,1] (valeur: {self.ag_taux_croisement})")
+        for attr in ("ag_taux_mutation_swap", "ag_taux_mutation_inv", "ag_taux_mutation_3opt"):
+            val = getattr(self, attr)
+            if not (0 <= val <= 1):
+                erreurs.append(f"{attr} doit être dans [0,1] (valeur: {val})")
+        if self.seuil_depannage >= self.seuil_incomplet:
+            erreurs.append(
+                f"seuil_depannage ({self.seuil_depannage}) doit être "
+                f"< seuil_incomplet ({self.seuil_incomplet})"
+            )
+        if self.ag_nb_elites >= self.ag_taille_population:
+            erreurs.append(
+                f"ag_nb_elites ({self.ag_nb_elites}) doit être "
+                f"< ag_taille_population ({self.ag_taille_population})"
+            )
+        return erreurs
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  2. STRUCTURES DE DONNÉES
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@dataclass
+class Wilaya:
+    nom: str
+    cout_camion: int
+    cout_depannage: int
+    axe: str
+
+    def __repr__(self) -> str:
+        return f"Wilaya({self.nom}, axe={self.axe}, cam={self.cout_camion:,}DA)"
+
+
+@dataclass
+class Vehicule:
+    id: str
+    type: str
+    wilaya_destination: str
+    places: int = 0
+
+    def __repr__(self) -> str:
+        return f"Veh({self.id},{self.type}>{self.wilaya_destination},{self.places}pl)"
+
+
+@dataclass
+class BlocWilaya:
+    """
+    Unité atomique manipulée par l'AG.
+    Regroupe TOUS les véhicules d'une même wilaya dans une zone.
+    """
+    wilaya: str
+    vehicules: List[Vehicule]
+    places_totales: int = 0
+    cout_camion: int = 0
+    axe: str = ""
+
+    def __post_init__(self):
+        self.places_totales = sum(v.places for v in self.vehicules)
+
+
+@dataclass
+class Camion:
+    id: str
+    vehicules: List[Vehicule] = field(default_factory=list)
+    destination_principale: str = ""
+    axe: str = ""
+    zone_id: int = -1
+    places_utilisees: int = 0
+    cout_total: int = 0
+    mode: str = "camion"  # "camion" | "camion_incomplet" | "depannage"
+
+    def ajouter_vehicule(self, v: "Vehicule", capacite: int, forcer: bool = False) -> bool:
+        if forcer or self.places_utilisees + v.places <= capacite:
+            self.vehicules.append(v)
+            self.places_utilisees += v.places
+            return True
+        return False
+
+    def places_restantes(self, capacite: int) -> int:
+        return capacite - self.places_utilisees
+
+    def taux_remplissage(self, capacite: int) -> float:
+        return self.places_utilisees / capacite if capacite > 0 else 0.0
+
+    def cout_moyen_par_vehicule(self) -> float:
+        nb = len(self.vehicules)
+        return self.cout_total / nb if nb > 0 else 0.0
+
+    def destinations_uniques(self) -> Set[str]:
+        return {v.wilaya_destination for v in self.vehicules}
+
+    def nb_destinations(self) -> int:
+        return len(self.destinations_uniques())
+
+    def __repr__(self) -> str:
+        dests = ", ".join(sorted(self.destinations_uniques()))
+        return f"Camion({self.id}, {len(self.vehicules)}veh, {self.cout_total:,}DA>{dests})"
+
+
+@dataclass
+class Recommandation:
+    type: str   # "info" | "alerte" | "suggestion"
+    message: str
+
+
+@dataclass
+class MetriquesRun:
+    """Métriques globales du run pour le JSON de sortie."""
+    timestamp: str = ""
+    duree_totale_s: float = 0.0
+    duree_ag_s: float = 0.0
+    nb_evaluations_fitness: int = 0
+    nb_vehicules_total: int = 0
+    nb_zones: int = 0
+    cout_total: int = 0
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  3. UTILITAIRES
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def normaliser_nom(nom: str) -> str:
+    nom = nom.strip()
+    return ''.join(
+        c for c in unicodedata.normalize('NFD', nom)
+        if unicodedata.category(c) != 'Mn'
+    )
+
+def distance_entre(
+    distances: Dict[Tuple[str, str], float], w1: str, w2: str
+) -> float:
+    if w1 == w2:
+        return 0.0
+    return distances.get((w1, w2), float('inf'))
+
+def get_cout_max(camion: Camion, wilayas: Dict[str, Wilaya]) -> int:
+    if not camion.vehicules:
+        return 0
+    return max(wilayas[v.wilaya_destination].cout_camion for v in camion.vehicules)
+
+def calculer_cout_camion(camion: Camion, wilayas: Dict[str, Wilaya]) -> int:
+    if not camion.vehicules:
+        return 0
+    return wilayas[camion.destination_principale].cout_camion
+
+def calculer_cout_depannage_total(
+    vehicules: List[Vehicule], wilayas: Dict[str, Wilaya]
+) -> int:
+    return sum(wilayas[v.wilaya_destination].cout_depannage for v in vehicules)
+
+def verifier_fichier(chemin: str, description: str) -> bool:
+    if not os.path.isfile(chemin):
+        print(f"  ✗ ERREUR : fichier introuvable -> {chemin}  ({description})")
+        return False
+    return True
+
+def generer_id_camion(n: int) -> str:
+    return f"C-{n:03d}"
+
+def generer_id_depannage(n: int) -> str:
+    return f"D-{n:03d}"
+
+def hacher_permutation(perm: List[int]) -> str:
+    """Hash rapide d'une permutation pour la mise en cache de fitness."""
+    return hashlib.md5(bytes(perm)).hexdigest()
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  4. VALIDATION ET CHARGEMENT DES DONNÉES
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def valider_csv_couts(chemin: str) -> List[str]:
+    """
+    Valide le fichier coûts et retourne une liste d'erreurs.
+
+    Colonnes requises : wilaya, cout_camion, cout_depannage
+    (la colonne 'axe' n'est plus lue depuis le CSV — voir AXE_PAR_WILAYA)
+    """
+    erreurs = []
+    colonnes_requises = {"wilaya", "cout_camion", "cout_depannage"}
+
+    try:
+        with open(chemin, newline='', encoding='utf-8-sig') as f:
+            reader = csv.DictReader(f)
+            if reader.fieldnames is None:
+                erreurs.append(f"{chemin}: fichier vide ou sans en-tête")
+                return erreurs
+            champs = {c.strip() for c in reader.fieldnames}
+            manquants = colonnes_requises - champs
+            if manquants:
+                erreurs.append(f"{chemin}: colonnes manquantes : {manquants}")
+                return erreurs
+            # Avertir si l'ancienne colonne 'axe' est encore présente (info)
+            if "axe" in champs:
+                erreurs.append(
+                    f"{chemin}: la colonne 'axe' est présente mais ignorée "
+                    f"— les axes sont désormais définis dans AXE_PAR_WILAYA."
+                )
+            for i, ligne in enumerate(reader, 2):
+                nom = normaliser_nom(ligne.get('wilaya', ''))
+                if not nom:
+                    erreurs.append(f"{chemin} ligne {i}: wilaya vide")
+                    continue
+                for col in ('cout_camion', 'cout_depannage'):
+                    val = ligne.get(col, '').strip()
+                    if val and not val.isdigit():
+                        erreurs.append(
+                            f"{chemin} ligne {i} ({nom}): '{col}' "
+                            f"non numérique ('{val}')"
+                        )
+                if nom not in AXE_PAR_WILAYA:
+                    erreurs.append(
+                        f"{chemin} ligne {i}: wilaya '{nom}' absente de "
+                        f"AXE_PAR_WILAYA — axe par défaut '{AXE_DEFAUT}' utilisé."
+                    )
+    except Exception as e:
+        erreurs.append(f"{chemin}: erreur de lecture ({e})")
+    return erreurs
+
+
+def valider_csv_distances(chemin: str, wilayas_connues: Set[str]) -> List[str]:
+    """Valide le fichier distances."""
+    erreurs = []
+    try:
+        with open(chemin, newline='', encoding='utf-8-sig') as f:
+            reader = csv.DictReader(f)
+            if reader.fieldnames is None:
+                erreurs.append(f"{chemin}: fichier vide ou sans en-tête")
+                return erreurs
+            cols = [normaliser_nom(h) for h in reader.fieldnames if h.strip() != 'wilaya']
+            for i, ligne in enumerate(reader, 2):
+                src = normaliser_nom(ligne.get('wilaya', ''))
+                for h_orig, dest in zip(
+                    [h for h in reader.fieldnames if h.strip() != 'wilaya'], cols
+                ):
+                    val = ligne.get(h_orig, '').strip()
+                    if val:
+                        try:
+                            float(val)
+                        except ValueError:
+                            erreurs.append(
+                                f"{chemin} ligne {i} ({src}->{dest}): "
+                                f"distance non numérique ('{val}')"
+                            )
+    except Exception as e:
+        erreurs.append(f"{chemin}: erreur de lecture ({e})")
+    return erreurs
+
+
+def charger_couts(chemin: str) -> Dict[str, Wilaya]:
+    """
+    Charge la grille des coûts depuis le CSV.
+    L'axe routier de chaque wilaya est résolu via AXE_PAR_WILAYA (table interne) ;
+    la colonne 'axe' du CSV est ignorée même si elle est présente.
+    """
+    wilayas: Dict[str, Wilaya] = {}
+    with open(chemin, newline='', encoding='utf-8-sig') as f:
+        for ligne in csv.DictReader(f):
+            nom = normaliser_nom(ligne['wilaya'])
+            try:
+                cc = int(ligne['cout_camion'])
+                cd = int(ligne['cout_depannage'])
+            except (ValueError, KeyError):
+                cc, cd = 0, 0
+            axe = AXE_PAR_WILAYA.get(nom, AXE_DEFAUT)
+            wilayas[nom] = Wilaya(nom=nom, cout_camion=cc, cout_depannage=cd, axe=axe)
+    return wilayas
+
+def charger_distances(chemin: str) -> Dict[Tuple[str, str], float]:
+    distances: Dict[Tuple[str, str], float] = {}
+    with open(chemin, newline='', encoding='utf-8-sig') as f:
+        lecteur  = csv.DictReader(f)
+        en_tetes = [normaliser_nom(h) for h in lecteur.fieldnames if h.strip() != 'wilaya']
+        for ligne in lecteur:
+            source = normaliser_nom(ligne['wilaya'])
+            for h_orig, dest in zip(
+                [h for h in lecteur.fieldnames if h.strip() != 'wilaya'],
+                en_tetes
+            ):
+                try:
+                    d = float(ligne[h_orig])
+                except (ValueError, KeyError):
+                    d = float('inf')
+                distances[(source, dest)] = d
+                distances[(dest, source)] = d
+    return distances
+
+def charger_demande(
+    chemin: str, config: Config, wilayas: Dict[str, Wilaya]
+) -> Tuple[List[Vehicule], List[Recommandation]]:
+    vehicules: List[Vehicule] = []
+    recos: List[Recommandation] = []
+    types_connus = set(config.encombrement.keys())
+    ids_vus: Set[str] = set()
+
+    with open(chemin, newline='', encoding='utf-8-sig') as f:
+        for i, ligne in enumerate(csv.DictReader(f), 2):
+            vid   = ligne.get('id_vehicule', '').strip()
+            vtype = ligne.get('type_vehicule', '').strip().upper()
+            vdest = normaliser_nom(ligne.get('wilaya_destination', ''))
+
+            if not vid:
+                recos.append(Recommandation("alerte",
+                    f"Ligne {i}: id_vehicule vide — ignoré."))
+                continue
+
+            if vid in ids_vus:
+                recos.append(Recommandation("alerte",
+                    f"Véhicule {vid}: ID dupliqué à la ligne {i} — ignoré."))
+                continue
+            ids_vus.add(vid)
+
+            if vtype not in types_connus:
+                recos.append(Recommandation("alerte",
+                    f"Véhicule {vid}: type '{vtype}' inconnu "
+                    f"(valides: {', '.join(sorted(types_connus))}). "
+                    f"Encombrement par défaut = 7 places."))
+
+            if vdest not in wilayas:
+                recos.append(Recommandation("alerte",
+                    f"Véhicule {vid}: wilaya '{vdest}' absente de la grille — ignoré."))
+                continue
+
+            vehicules.append(Vehicule(
+                id=vid, type=vtype, wilaya_destination=vdest,
+                places=config.encombrement.get(vtype, 7)
+            ))
+
+    return vehicules, recos
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  5. PHASE 1 — ZONAGE PAR AXE ROUTIER
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def phase1_zonage(
+    vehicules: List[Vehicule],
+    wilayas: Dict[str, Wilaya],
+    distances: Dict[Tuple[str, str], float],
+    config: Config
+) -> Tuple[Dict[int, List[Vehicule]], List[Recommandation]]:
+    recos: List[Recommandation] = []
+
+    dests_par_axe: Dict[str, Set[str]] = {}
+    for v in vehicules:
+        axe = wilayas[v.wilaya_destination].axe
+        dests_par_axe.setdefault(axe, set()).add(v.wilaya_destination)
+
+    zones: Dict[int, Set[str]] = {}
+    wilaya_vers_zone: Dict[str, int] = {}
+    axe_vers_zone: Dict[str, int] = {}
+    cpt = 0
+
+    for axe, dests in dests_par_axe.items():
+        zones[cpt] = set(dests)
+        axe_vers_zone[axe] = cpt
+        for nom in dests:
+            wilaya_vers_zone[nom] = cpt
+        cpt += 1
+
+    fusions: Set[Tuple[str, str]] = set()
+    for axe, adjacents in config.axes_adjacents.items():
+        if axe not in axe_vers_zone:
+            continue
+        for axe_adj in adjacents:
+            if axe_adj not in axe_vers_zone:
+                continue
+            paire = tuple(sorted([axe, axe_adj]))
+            if paire in fusions:
+                continue
+            fusions.add(paire)
+
+            id_a = axe_vers_zone[axe]
+            id_b = axe_vers_zone[axe_adj]
+            if id_a == id_b:
+                continue
+
+            proches = []
+            for wa in zones.get(id_a, set()):
+                for wb in zones.get(id_b, set()):
+                    d = distance_entre(distances, wa, wb)
+                    if d != float('inf') and d < config.seuil_proximite_km:
+                        proches.append((wa, wb, d))
+
+            if proches:
+                zones[id_a] = zones[id_a] | zones[id_b]
+                for nom in zones[id_b]:
+                    wilaya_vers_zone[nom] = id_a
+                axe_vers_zone[axe_adj] = id_a
+                del zones[id_b]
+                for wa, wb, d in proches:
+                    recos.append(Recommandation("info",
+                        f"Fusion zones : {wa} ({wilayas[wa].axe}) <> "
+                        f"{wb} ({wilayas[wb].axe}), dist={d:.0f} km."))
+
+    vehs_par_zone: Dict[int, List[Vehicule]] = {}
+    for v in vehicules:
+        zid = wilaya_vers_zone.get(v.wilaya_destination)
+        if zid is not None:
+            vehs_par_zone.setdefault(zid, []).append(v)
+
+    return vehs_par_zone, recos
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  5b. CONSTRUCTION DES BLOCS-WILAYA
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def construire_blocs(
+    vehicules_zone: List[Vehicule],
+    wilayas: Dict[str, Wilaya]
+) -> List[BlocWilaya]:
+    """
+    Regroupe les véhicules d'une zone en blocs atomiques par wilaya.
+    Les véhicules sont triés par encombrement décroissant (First-Fit Decreasing).
+    """
+    groupes: Dict[str, List[Vehicule]] = {}
+    for v in vehicules_zone:
+        groupes.setdefault(v.wilaya_destination, []).append(v)
+
+    blocs: List[BlocWilaya] = []
+    for nom_wilaya, vehs in groupes.items():
+        vehs_tries = sorted(vehs, key=lambda v: v.places, reverse=True)
+        b = BlocWilaya(
+            wilaya=nom_wilaya,
+            vehicules=vehs_tries,
+            cout_camion=wilayas[nom_wilaya].cout_camion,
+            axe=wilayas[nom_wilaya].axe,
+        )
+        blocs.append(b)
+
+    return blocs
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  6. PHASE 2 — ALGORITHME GÉNÉTIQUE SUR BLOCS-WILAYA
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# ── 6.1  Décodeur ─────────────────────────────────────────────────────────────
+
+def decoder_chromosome_blocs(
+    permutation_blocs: List[int],
+    blocs: List[BlocWilaya],
+    wilayas: Dict[str, Wilaya],
+    distances: Dict[Tuple[str, str], float],
+    config: Config,
+    id_zone: int,
+    compteur_debut: int = 1
+) -> List[Camion]:
+    """
+    Transforme une permutation de blocs-wilaya en liste de camions.
+
+    Garantie de regroupement par wilaya :
+      - Chaque bloc est traité d'un seul tenant (tous les véhicules de la
+        wilaya consécutivement).
+      - Un bloc ne rejoint un camion mutualisé que si TOUS ses véhicules
+        restants tiennent d'un coup.
+      - Débordement inévitable → camions supplémentaires mono-wilaya.
+    """
+    seuil_regroupement = config.seuil_proximite_km * 4  # 320 km par défaut
+
+    camions_ouverts: List[Camion] = []
+    camions_par_wilaya: Dict[str, List[Camion]] = {}
+    cpt = compteur_debut
+
+    def ouvrir_camion_dedie(wilaya: str, axe: str) -> Camion:
+        nonlocal cpt
+        cam = Camion(
+            id=generer_id_camion(cpt),
+            destination_principale=wilaya,
+            axe=axe,
+            zone_id=id_zone,
+        )
+        camions_ouverts.append(cam)
+        camions_par_wilaya.setdefault(wilaya, []).append(cam)
+        cpt += 1
+        return cam
+
+    for idx_bloc in permutation_blocs:
+        bloc = blocs[idx_bloc]
+        vehicules_restants = list(bloc.vehicules)
+
+        # Étape 1 : remplir d'abord les camions déjà ouverts pour cette wilaya
+        for cam_existant in camions_par_wilaya.get(bloc.wilaya, []):
+            if not vehicules_restants:
+                break
+            encore = []
+            for v in vehicules_restants:
+                if not cam_existant.ajouter_vehicule(v, config.capacite_camion):
+                    encore.append(v)
+            vehicules_restants = encore
+
+        if not vehicules_restants:
+            continue
+
+        # Étape 2 : camion mutualisé — seulement si le bloc entier y tient
+        places_restantes_bloc = sum(v.places for v in vehicules_restants)
+        camion_mutualise_trouve = None
+
+        for cam in camions_ouverts:
+            if cam.places_restantes(config.capacite_camion) < places_restantes_bloc:
+                continue
+            dests = cam.destinations_uniques()
+            if bloc.wilaya in dests:
+                continue
+            if len(dests) >= config.max_destinations_par_camion:
+                continue
+
+            meme_axe = (wilayas[cam.destination_principale].axe == bloc.axe)
+            dist = distance_entre(distances, cam.destination_principale, bloc.wilaya)
+            proche = (dist != float('inf') and dist < seuil_regroupement)
+            if not (meme_axe or proche):
+                continue
+
+            camion_mutualise_trouve = cam
+            break
+
+        if camion_mutualise_trouve is not None:
+            for v in vehicules_restants:
+                camion_mutualise_trouve.ajouter_vehicule(v, config.capacite_camion)
+            camions_par_wilaya.setdefault(bloc.wilaya, []).append(camion_mutualise_trouve)
+            vehicules_restants = []
+
+        # Étape 3 : camion(s) dédié(s) pour les véhicules restants
+        while vehicules_restants:
+            cam_dedie = ouvrir_camion_dedie(bloc.wilaya, bloc.axe)
+            encore = []
+            for v in vehicules_restants:
+                if not cam_dedie.ajouter_vehicule(v, config.capacite_camion):
+                    encore.append(v)
+            vehicules_restants = encore
+            # Sécurité : véhicule plus grand que la capacité → forcé seul
+            if vehicules_restants and cam_dedie.places_utilisees == 0:
+                cam_dedie.ajouter_vehicule(
+                    vehicules_restants.pop(0), config.capacite_camion, forcer=True
+                )
+
+    for cam in camions_ouverts:
+        cam.cout_total = calculer_cout_camion(cam, wilayas)
+
+    return camions_ouverts
+
+
+# ── 6.2  Cache de fitness ─────────────────────────────────────────────────────
+
+class CacheFitness:
+    """
+    Cache LRU simple pour éviter de recalculer la fitness d'une permutation
+    déjà évaluée. Clé = hash MD5 de la permutation (bytes).
+    """
+    def __init__(self, capacite: int = 8192):
+        self._cache: Dict[str, int] = {}
+        self._ordre: List[str] = []
+        self._capacite = capacite
+        self.nb_evaluations = 0
+        self.nb_hits = 0
+
+    def get(self, cle: str) -> Optional[int]:
+        val = self._cache.get(cle)
+        if val is not None:
+            self.nb_hits += 1
+        return val
+
+    def set(self, cle: str, valeur: int) -> None:
+        self.nb_evaluations += 1
+        if cle in self._cache:
+            return
+        if len(self._ordre) >= self._capacite:
+            ancien = self._ordre.pop(0)
+            del self._cache[ancien]
+        self._cache[cle] = valeur
+        self._ordre.append(cle)
+
+    @property
+    def taux_hit(self) -> float:
+        total = self.nb_evaluations + self.nb_hits
+        return self.nb_hits / total if total > 0 else 0.0
+
+
+# ── 6.3  Fitness ──────────────────────────────────────────────────────────────
+
+def evaluer_fitness_blocs(
+    permutation_blocs: List[int],
+    blocs: List[BlocWilaya],
+    wilayas: Dict[str, Wilaya],
+    distances: Dict[Tuple[str, str], float],
+    config: Config,
+    id_zone: int,
+    cache: Optional[CacheFitness] = None
+) -> int:
+    """Fitness = somme des coûts camion de la solution décodée."""
+    if cache is not None:
+        cle = hacher_permutation(permutation_blocs)
+        val_cache = cache.get(cle)
+        if val_cache is not None:
+            return val_cache
+
+    camions = decoder_chromosome_blocs(
+        permutation_blocs, blocs, wilayas, distances, config, id_zone
+    )
+    cout = sum(calculer_cout_camion(c, wilayas) for c in camions if c.vehicules)
+
+    if cache is not None:
+        cache.set(cle, cout)
+    return cout
+
+
+# ── 6.4  Opérateurs génétiques ────────────────────────────────────────────────
+
+def croisement_ox(parent1: List[int], parent2: List[int]) -> List[int]:
+    """Order Crossover (OX) : préserve des sous-séquences de blocs."""
+    n = len(parent1)
+    if n <= 1:
+        return parent1[:]
+    a, b = sorted(random.sample(range(n), 2))
+    enfant = [-1] * n
+    enfant[a:b+1] = parent1[a:b+1]
+    segment = set(parent1[a:b+1])
+    pos = (b + 1) % n
+    for gene in parent2[b+1:] + parent2[:b+1]:
+        if gene not in segment:
+            enfant[pos] = gene
+            pos = (pos + 1) % n
+    return enfant
+
+
+def croisement_pmx(parent1: List[int], parent2: List[int]) -> List[int]:
+    """
+    Partially Mapped Crossover (PMX) — implémentation robuste.
+    Copie le segment de parent1, puis remplit les positions restantes
+    avec les valeurs de parent2 qui ne sont pas encore dans l'enfant,
+    dans leur ordre d'apparition dans parent2.
+    Cette variante (parfois appelée "PMX simple") est toujours valide
+    et évite les cycles infinis du mapping classique.
+    """
+    n = len(parent1)
+    if n <= 1:
+        return parent1[:]
+    a, b = sorted(random.sample(range(n), 2))
+    segment = set(parent1[a:b+1])
+    # Valeurs de parent2 non couvertes par le segment, dans l'ordre
+    reste = [v for v in parent2 if v not in segment]
+    enfant = [-1] * n
+    enfant[a:b+1] = parent1[a:b+1]
+    pos = 0
+    for i in range(n):
+        if enfant[i] == -1:
+            enfant[i] = reste[pos]
+            pos += 1
+    return enfant
+
+
+def mutation_swap(perm: List[int]) -> List[int]:
+    """Échange deux gènes aléatoires."""
+    mut = perm[:]
+    if len(mut) >= 2:
+        i, j = random.sample(range(len(mut)), 2)
+        mut[i], mut[j] = mut[j], mut[i]
+    return mut
+
+
+def mutation_inversion(perm: List[int]) -> List[int]:
+    """Inverse un segment aléatoire (2-opt)."""
+    mut = perm[:]
+    if len(mut) >= 2:
+        a, b = sorted(random.sample(range(len(mut)), 2))
+        mut[a:b+1] = reversed(mut[a:b+1])
+    return mut
+
+
+def mutation_3opt(perm: List[int]) -> List[int]:
+    """
+    Mutation 3-opt : extrait un segment et le réinsère à une autre position.
+    Explore des voisinages inaccessibles au swap ou à l'inversion seule.
+    """
+    mut = perm[:]
+    n = len(mut)
+    if n < 4:
+        return mut
+    # Sélectionner un segment [a, b] et une position d'insertion i
+    a, b = sorted(random.sample(range(n), 2))
+    segment = mut[a:b+1]
+    reste = mut[:a] + mut[b+1:]
+    if not reste:
+        return mut
+    pos = random.randrange(len(reste) + 1)
+    return reste[:pos] + segment + reste[pos:]
+
+
+def selection_tournoi(
+    population: List[List[int]], fitnesses: List[int], k: int
+) -> List[int]:
+    candidats = random.sample(range(len(population)), min(k, len(population)))
+    gagnant   = min(candidats, key=lambda i: fitnesses[i])
+    return population[gagnant][:]
+
+
+# ── 6.5  Initialisation de population diversifiée ─────────────────────────────
+
+def initialiser_population(
+    n: int,
+    taille_population: int,
+    blocs: List[BlocWilaya],
+    config: Config
+) -> List[List[int]]:
+    """
+    Crée une population initiale diversifiée avec plusieurs heuristiques :
+      1. Greedy coût décroissant (wilayas les plus chères en premier)
+      2. Greedy coût croissant
+      3. Greedy par places_totales décroissant (gros blocs en premier)
+      4. Greedy par axe routier (regroupe les wilayas du même axe)
+      5. Reste : perturbations aléatoires des heuristiques précédentes
+
+    Une population initiale de meilleure qualité accélère la convergence
+    et réduit le risque de se bloquer dans des optima locaux.
+    """
+    population: List[List[int]] = []
+
+    # 1. Greedy coût décroissant (heuristique de référence)
+    h1 = sorted(range(n), key=lambda i: blocs[i].cout_camion, reverse=True)
+    population.append(h1)
+
+    # 2. Greedy coût croissant
+    if taille_population > 1:
+        h2 = sorted(range(n), key=lambda i: blocs[i].cout_camion)
+        population.append(h2)
+
+    # 3. Greedy places décroissant (First-Fit Decreasing)
+    if taille_population > 2:
+        h3 = sorted(range(n), key=lambda i: blocs[i].places_totales, reverse=True)
+        population.append(h3)
+
+    # 4. Greedy par axe + coût décroissant (regroupe les wilayas par couloir)
+    if taille_population > 3:
+        h4 = sorted(range(n), key=lambda i: (blocs[i].axe, -blocs[i].cout_camion))
+        population.append(h4)
+
+    # 5. Perturbations des heuristiques
+    bases = [h1, h2, h3] if len(population) >= 3 else [h1]
+    while len(population) < taille_population:
+        base = random.choice(bases)[:]
+        random.shuffle(base)
+        population.append(base)
+
+    return population
+
+
+# ── 6.6  Boucle AG principale avec restarts ───────────────────────────────────
+
+def algorithme_genetique_blocs(
+    blocs: List[BlocWilaya],
+    wilayas: Dict[str, Wilaya],
+    distances: Dict[Tuple[str, str], float],
+    config: Config,
+    id_zone: int,
+    compteur_camion: int = 1
+) -> Tuple[List[Camion], dict]:
+    """
+    AG sur blocs-wilaya avec :
+      - Population initiale diversifiée
+      - Cache de fitness
+      - Choix aléatoire OX / PMX pour le croisement
+      - Mutations swap + inversion + 3-opt
+      - Restart anti-stagnation (injection de diversité)
+    """
+    n = len(blocs)
+    if n == 0:
+        return [], {}
+
+    # Cas trivial : zone mono-wilaya
+    if n == 1:
+        camions = decoder_chromosome_blocs(
+            [0], blocs, wilayas, distances, config, id_zone, compteur_camion
+        )
+        cout = sum(c.cout_total for c in camions)
+        stats = {
+            "generations_executees": 0,
+            "cout_initial": cout, "cout_final": cout,
+            "amelioration_pct": 0.0,
+            "stagnation_arret": False, "historique": [cout],
+            "nb_evaluations": 0, "taux_cache_hit": 0.0,
+            "nb_restarts": 0,
+        }
+        return camions, stats
+
+    random.seed(config.ag_graine + id_zone)
+    cache = CacheFitness()
+
+    # Population initiale diversifiée
+    population = initialiser_population(n, config.ag_taille_population, blocs, config)
+
+    def eval_pop(pop: List[List[int]]) -> List[int]:
+        return [
+            evaluer_fitness_blocs(p, blocs, wilayas, distances, config, id_zone, cache)
+            for p in pop
+        ]
+
+    fitnesses = eval_pop(population)
+    meilleur_cout  = min(fitnesses)
+    meilleure_perm = population[fitnesses.index(meilleur_cout)][:]
+    historique     = [meilleur_cout]
+    stagnation_cpt = 0
+    nb_restarts    = 0
+
+    for gen in range(config.ag_nb_generations):
+        stagnation = stagnation_cpt >= config.ag_stagnation_max
+
+        # Restart anti-stagnation : on garde les élites et on régénère le reste
+        if stagnation and nb_restarts < config.ag_nb_restarts:
+            nb_restarts += 1
+            indices_tries = sorted(range(len(population)), key=lambda i: fitnesses[i])
+            elites_perm = [population[i][:] for i in indices_tries[:config.ag_nb_elites]]
+            population = elites_perm + initialiser_population(
+                n, config.ag_taille_population - config.ag_nb_elites, blocs, config
+            )
+            fitnesses = eval_pop(population)
+            stagnation_cpt = 0
+            cout_apres = min(fitnesses)
+            if cout_apres < meilleur_cout:
+                meilleur_cout  = cout_apres
+                meilleure_perm = population[fitnesses.index(cout_apres)][:]
+            historique.append(meilleur_cout)
+            continue
+
+        if stagnation and nb_restarts >= config.ag_nb_restarts:
+            break  # Convergence définitive
+
+        # Élitisme
+        indices_tries = sorted(range(len(population)), key=lambda i: fitnesses[i])
+        elites = [population[i][:] for i in indices_tries[:config.ag_nb_elites]]
+        nouvelle_gen: List[List[int]] = elites[:]
+
+        while len(nouvelle_gen) < config.ag_taille_population:
+            if random.random() < config.ag_taux_croisement:
+                p1 = selection_tournoi(population, fitnesses, config.ag_taille_tournoi)
+                p2 = selection_tournoi(population, fitnesses, config.ag_taille_tournoi)
+                # Alterner OX et PMX pour diversifier les croisements
+                if random.random() < 0.5:
+                    enfant = croisement_ox(p1, p2)
+                else:
+                    enfant = croisement_pmx(p1, p2)
+            else:
+                enfant = selection_tournoi(population, fitnesses, config.ag_taille_tournoi)
+
+            if random.random() < config.ag_taux_mutation_swap:
+                enfant = mutation_swap(enfant)
+            if random.random() < config.ag_taux_mutation_inv:
+                enfant = mutation_inversion(enfant)
+            if random.random() < config.ag_taux_mutation_3opt:
+                enfant = mutation_3opt(enfant)
+
+            nouvelle_gen.append(enfant)
+
+        population = nouvelle_gen
+        fitnesses  = eval_pop(population)
+
+        cout_gen = min(fitnesses)
+        if cout_gen < meilleur_cout:
+            meilleur_cout  = cout_gen
+            meilleure_perm = population[fitnesses.index(cout_gen)][:]
+            stagnation_cpt = 0
+        else:
+            stagnation_cpt += 1
+
+        historique.append(meilleur_cout)
+
+    camions_finaux = decoder_chromosome_blocs(
+        meilleure_perm, blocs, wilayas, distances, config,
+        id_zone, compteur_debut=compteur_camion
+    )
+
+    cout_initial = historique[0] if historique else meilleur_cout
+    stats = {
+        "generations_executees": len(historique),
+        "cout_initial":          cout_initial,
+        "cout_final":            meilleur_cout,
+        "amelioration_pct":      round(
+            100 * (cout_initial - meilleur_cout) / cout_initial, 1
+        ) if cout_initial > 0 else 0.0,
+        "stagnation_arret":      stagnation_cpt >= config.ag_stagnation_max,
+        "historique":            historique,
+        "nb_evaluations":        cache.nb_evaluations,
+        "taux_cache_hit":        round(cache.taux_hit, 3),
+        "nb_restarts":           nb_restarts,
+    }
+
+    return camions_finaux, stats
+
+
+# ── 6.7  Orchestration Phase 2 (avec parallélisation optionnelle) ─────────────
+
+def _traiter_zone(args: tuple) -> tuple:
+    """Worker pour ThreadPoolExecutor — un appel AG par zone."""
+    id_zone, vehs_zone, wilayas, distances, config, compteur = args
+    blocs = construire_blocs(vehs_zone, wilayas)
+    camions_zone, stats = algorithme_genetique_blocs(
+        blocs, wilayas, distances, config, id_zone,
+        compteur_camion=compteur
+    )
+    stats["id_zone"] = id_zone
+    return id_zone, camions_zone, stats, blocs
+
+
+def phase2_ag(
+    vehicules_par_zone: Dict[int, List[Vehicule]],
+    wilayas: Dict[str, Wilaya],
+    distances: Dict[Tuple[str, str], float],
+    config: Config,
+    clr: Couleurs
+) -> Tuple[List[Camion], List[Recommandation], List[dict]]:
+    """
+    Lance l'AG (sur blocs-wilaya) sur chaque zone.
+    Si config.ag_parallele=True et plusieurs zones, utilise ThreadPoolExecutor.
+    """
+    tous_camions: List[Camion] = []
+    recos: List[Recommandation] = []
+    toutes_stats: List[dict] = []
+
+    # Calcul des offsets de compteur par zone (séquentiel pour éviter collisions)
+    offsets: Dict[int, int] = {}
+    cpt = 1
+    for id_zone, vehs_zone in vehicules_par_zone.items():
+        offsets[id_zone] = cpt
+        # Estimation haute : au pire 1 camion par véhicule
+        cpt += len(vehs_zone) + 1
+
+    args_list = [
+        (id_zone, vehs, wilayas, distances, config, offsets[id_zone])
+        for id_zone, vehs in vehicules_par_zone.items()
+    ]
+
+    nb_zones = len(args_list)
+    utiliser_parallele = config.ag_parallele and nb_zones > 1
+
+    if utiliser_parallele:
+        resultats: Dict[int, tuple] = {}
+        with ThreadPoolExecutor(max_workers=min(config.ag_nb_workers, nb_zones)) as ex:
+            futures = {ex.submit(_traiter_zone, args): args[0] for args in args_list}
+            for future in as_completed(futures):
+                id_zone, camions_zone, stats, blocs = future.result()
+                resultats[id_zone] = (camions_zone, stats, blocs)
+        # Réordonner par id_zone pour un rapport cohérent
+        for id_zone in sorted(resultats):
+            camions_zone, stats, blocs = resultats[id_zone]
+            _afficher_zone(id_zone, camions_zone, stats, blocs, wilayas, config, clr, recos, toutes_stats)
+            tous_camions.extend(camions_zone)
+    else:
+        for args in args_list:
+            id_zone, camions_zone, stats, blocs = _traiter_zone(args)
+            _afficher_zone(id_zone, camions_zone, stats, blocs, wilayas, config, clr, recos, toutes_stats)
+            tous_camions.extend(camions_zone)
+
+    return tous_camions, recos, toutes_stats
+
+
+def _afficher_zone(
+    id_zone: int,
+    camions_zone: List[Camion],
+    stats: dict,
+    blocs: List[BlocWilaya],
+    wilayas: Dict[str, Wilaya],
+    config: Config,
+    clr: Couleurs,
+    recos: List[Recommandation],
+    toutes_stats: List[dict]
+) -> None:
+    """Affichage et collecte des stats pour une zone traitée."""
+    nb_vehs = sum(len(b.vehicules) for b in blocs)
+    dests_zone = sorted(b.wilaya for b in blocs)
+
+    print(f"\n  {clr.DIM}Zone {id_zone} "
+          f"({nb_vehs} veh., {len(blocs)} wilaya(s)) : "
+          f"{', '.join(dests_zone)}{clr.RESET}")
+
+    nb_cam = len(camions_zone)
+    ameli  = stats.get("amelioration_pct", 0)
+    gens   = stats.get("generations_executees", 0)
+    hits   = stats.get("taux_cache_hit", 0.0)
+    restartes = stats.get("nb_restarts", 0)
+
+    print(
+        f"    {clr.VERT}OK{clr.RESET} {nb_cam} camion(s) | "
+        f"{gens} gen. | "
+        f"amelioration : "
+        f"{clr.VERT if ameli > 0 else clr.DIM}{ameli:.1f}%{clr.RESET} | "
+        f"cache hit : {hits:.0%} | "
+        f"restarts : {restartes}"
+    )
+
+    if ameli > 0:
+        recos.append(Recommandation("info",
+            f"Zone {id_zone} : AG a réduit le coût de {ameli:.1f}% "
+            f"({stats['cout_initial']:,} → {stats['cout_final']:,} DA)."))
+
+    toutes_stats.append(stats)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  7. PHASE 3 — CLASSIFICATION FINALE
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def phase3_optimisation(
+    camions: List[Camion],
+    wilayas: Dict[str, Wilaya],
+    config: Config
+) -> Tuple[List[Camion], List[Camion], List[Recommandation]]:
+    """
+    Classifie chaque camion selon le nombre de véhicules qu'il contient :
+      ≤ seuil_depannage  → dépannage individuel (un camion léger par véhicule)
+      ≤ seuil_incomplet  → camion INCOMPLET (signalé, conservé)
+      > seuil_incomplet  → camion COMPLET
+    """
+    finaux: List[Camion] = []
+    depannages: List[Camion] = []
+    recos: List[Recommandation] = []
+    cpt_dep = 1
+
+    for cam in camions:
+        if not cam.vehicules:
+            continue
+
+        nb_vehs = len(cam.vehicules)
+
+        if nb_vehs <= config.seuil_depannage:
+            recos.append(Recommandation("suggestion",
+                f"{cam.id} → dépannage individuel "
+                f"({nb_vehs} véhicule(s) ≤ seuil {config.seuil_depannage})."))
+            for v in cam.vehicules:
+                cd = wilayas[v.wilaya_destination].cout_depannage
+                depannages.append(Camion(
+                    id=generer_id_depannage(cpt_dep),
+                    vehicules=[v],
+                    destination_principale=v.wilaya_destination,
+                    axe=cam.axe, zone_id=cam.zone_id,
+                    places_utilisees=v.places,
+                    cout_total=cd, mode="depannage"
+                ))
+                cpt_dep += 1
+            continue
+
+        if nb_vehs <= config.seuil_incomplet:
+            cam.mode = "camion_incomplet"
+            taux = cam.taux_remplissage(config.capacite_camion)
+            recos.append(Recommandation("alerte",
+                f"{cam.id} → camion INCOMPLET "
+                f"({nb_vehs} veh., {taux:.0%}). "
+                f"Envisager report ou regroupement."))
+            finaux.append(cam)
+            continue
+
+        cam.mode = "camion"
+        finaux.append(cam)
+
+    return finaux, depannages, recos
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  8. RAPPORT TEXTUEL
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def generer_rapport(
+    camions: List[Camion],
+    depannages: List[Camion],
+    recos: List[Recommandation],
+    stats_ag: List[dict],
+    nb_vehicules_total: int,
+    wilayas: Dict[str, Wilaya],
+    config: Config,
+    metriques: MetriquesRun
+) -> str:
+    L: List[str] = []
+    SEP  = "=" * 78
+    SEP2 = "-" * 78
+
+    camions_complets   = [c for c in camions if c.mode == "camion"]
+    camions_incomplets = [c for c in camions if c.mode == "camion_incomplet"]
+    camions_tries      = sorted(camions, key=lambda c: c.cout_total, reverse=True)
+
+    cout_cam    = sum(c.cout_total for c in camions)
+    cout_dep    = sum(d.cout_total for d in depannages)
+    cout_global = cout_cam + cout_dep
+    nb_veh_cam  = sum(len(c.vehicules) for c in camions)
+    nb_veh_dep  = sum(len(d.vehicules) for d in depannages)
+    taux_moyen  = (
+        sum(c.taux_remplissage(config.capacite_camion) for c in camions) / len(camions)
+        if camions else 0
+    )
+    nb_eval_total = sum(s.get("nb_evaluations", 0) for s in stats_ag)
+
+    L.append(SEP)
+    L.append("  PLAN D'AFFECTATION QUOTIDIEN - TRANSPORT VEHICULES (Algorithme Genetique v2)")
+    L.append("  Usine FlexPen, Oran  -  Regroupement garanti par wilaya")
+    L.append(f"  Généré le {metriques.timestamp}")
+    L.append(SEP)
+    L.append("")
+
+    L.append("  RESUME GLOBAL")
+    L.append(SEP2)
+    L.append(f"  Véhicules à expédier           : {nb_vehicules_total}")
+    L.append(f"  Véhicules par camion           : {nb_veh_cam}")
+    L.append(f"  Véhicules par dépannage        : {nb_veh_dep}")
+    L.append(f"  Camions complets  (>={config.seuil_incomplet+1} veh.)  : {len(camions_complets)}")
+    L.append(f"  Camions incomplets (3-{config.seuil_incomplet} veh.)   : {len(camions_incomplets)}")
+    L.append(f"  Dépannages        (1-{config.seuil_depannage} veh.)    : {len(depannages)}")
+    L.append(f"  Taux de remplissage moyen      : {taux_moyen:.0%}")
+    L.append(f"  Coût total camions             : {cout_cam:>14,} DA")
+    L.append(f"  Coût total dépannages          : {cout_dep:>14,} DA")
+    L.append(f"  {'─'*57}")
+    L.append(f"  COUT TOTAL                     : {cout_global:>14,} DA")
+    L.append("")
+
+    L.append("  PERFORMANCES")
+    L.append(SEP2)
+    L.append(f"  Durée totale                   : {metriques.duree_totale_s:.2f}s")
+    L.append(f"  Durée AG                       : {metriques.duree_ag_s:.2f}s")
+    L.append(f"  Évaluations fitness (total)    : {nb_eval_total:,}")
+    L.append("")
+
+    if stats_ag:
+        L.append(SEP2)
+        L.append("  STATISTIQUES ALGORITHME GENETIQUE")
+        L.append(SEP2)
+        total_ameli = 0
+        for s in stats_ag:
+            ameli    = s.get("amelioration_pct", 0)
+            total_ameli += ameli
+            arret    = "anticipé (stagnation)" if s.get("stagnation_arret") else "complet"
+            hits     = s.get("taux_cache_hit", 0.0)
+            restarts = s.get("nb_restarts", 0)
+            L.append(
+                f"  Zone {s['id_zone']:>2} : {s['generations_executees']:>4} gen. | "
+                f"initial {s['cout_initial']:>12,} DA -> final {s['cout_final']:>12,} DA | "
+                f"amélioration {ameli:>5.1f}% | cache hit {hits:.0%} | "
+                f"restarts {restarts} | arrêt {arret}"
+            )
+        L.append(f"  Amélioration moyenne : {total_ameli / len(stats_ag):.1f}%")
+        L.append("")
+
+    L.append(SEP)
+    L.append("  DETAIL DES CAMIONS")
+    L.append(SEP)
+
+    for cam in camions_tries:
+        taux      = cam.taux_remplissage(config.capacite_camion)
+        cout_moy  = cam.cout_moyen_par_vehicule()
+        cout_unit = get_cout_max(cam, wilayas)
+        etiquette = "  [INCOMPLET]" if cam.mode == "camion_incomplet" else ""
+
+        L.append("")
+        L.append(f"  +- {cam.id} {'-'*(70-len(cam.id))}{etiquette}")
+        L.append(f"  | Statut             : {cam.mode.upper()}")
+        L.append(f"  | Dest. principale   : {cam.destination_principale}")
+        L.append(f"  | Axe routier        : {cam.axe}")
+        L.append(f"  | Destinations       : {cam.nb_destinations()} "
+                  f"({', '.join(sorted(cam.destinations_uniques()))})")
+        L.append(f"  | Remplissage        : {cam.places_utilisees}/{config.capacite_camion} "
+                  f"places ({taux:.0%})")
+        L.append(f"  | Nb véhicules       : {len(cam.vehicules)}")
+        L.append(f"  | Coût total         : {cam.cout_total:>12,} DA  "
+                  f"(moy. {cout_moy:>10,.0f} DA/veh.)")
+        L.append(f"  |")
+        L.append(f"  | {'ID':<10} {'Type':<6} {'Destination':<22} {'Places':<8} {'Coût unit.':<14}")
+        L.append(f"  | {'─'*10} {'─'*6} {'─'*22} {'─'*8} {'─'*14}")
+        for v in cam.vehicules:
+            L.append(
+                f"  | {v.id:<10} {v.type:<6} {v.wilaya_destination:<22} "
+                f"{v.places:<8} {cout_unit:>12,} DA"
+            )
+        L.append(f"  +{'─'*74}")
+
+    if depannages:
+        L.append("")
+        L.append(SEP)
+        L.append("  DEPANNAGES INDIVIDUELS")
+        L.append(SEP)
+        L.append(f"  {'ID dép.':<10} {'Véhicule':<10} {'Type':<6} "
+                 f"{'Destination':<22} {'Coût dép.':<14}")
+        L.append(f"  {'─'*10} {'─'*10} {'─'*6} {'─'*22} {'─'*14}")
+        for dep in sorted(depannages, key=lambda d: d.cout_total, reverse=True):
+            for v in dep.vehicules:
+                L.append(
+                    f"  {dep.id:<10} {v.id:<10} {v.type:<6} "
+                    f"{v.wilaya_destination:<22} {dep.cout_total:>12,} DA"
+                )
+
+    if recos:
+        L.append("")
+        L.append(SEP)
+        L.append("  RECOMMANDATIONS DU SYSTEME")
+        L.append(SEP)
+        icones = {"info": "[INFO]", "alerte": "[ALERTE]", "suggestion": "[SUGGESTION]"}
+        for r in recos:
+            L.append(f"  {icones.get(r.type,'[?]')} {r.message}")
+
+    L.append("")
+    L.append(SEP)
+    return "\n".join(L)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  9. EXPORTS CSV ET JSON
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def exporter_csv(
+    camions: List[Camion],
+    depannages: List[Camion],
+    wilayas: Dict[str, Wilaya],
+    chemin: str
+) -> None:
+    with open(chemin, 'w', newline='', encoding='utf-8') as f:
+        w = csv.writer(f)
+        w.writerow([
+            "mode", "statut_completude", "id_transport",
+            "id_vehicule", "type_vehicule", "wilaya_destination",
+            "axe", "dest_principale", "places",
+            "nb_vehicules_transport", "cout_unitaire", "cout_total_transport",
+        ])
+        for cam in camions:
+            cu     = get_cout_max(cam, wilayas)
+            statut = "incomplet" if cam.mode == "camion_incomplet" else "complet"
+            nb_v   = len(cam.vehicules)
+            for v in cam.vehicules:
+                w.writerow([
+                    cam.mode, statut, cam.id,
+                    v.id, v.type, v.wilaya_destination,
+                    cam.axe, cam.destination_principale,
+                    v.places, nb_v, cu, cam.cout_total,
+                ])
+        for dep in depannages:
+            for v in dep.vehicules:
+                w.writerow([
+                    "depannage", "depannage", dep.id,
+                    v.id, v.type, v.wilaya_destination,
+                    dep.axe, v.wilaya_destination,
+                    v.places, 1, dep.cout_total, dep.cout_total,
+                ])
+
+
+def exporter_json(
+    camions: List[Camion],
+    depannages: List[Camion],
+    wilayas: Dict[str, Wilaya],
+    config: Config,
+    stats_ag: List[dict],
+    metriques: MetriquesRun,
+    chemin: str
+) -> None:
+    camions_complets   = [c for c in camions if c.mode == "camion"]
+    camions_incomplets = [c for c in camions if c.mode == "camion_incomplet"]
+
+    donnees = {
+        "meta": {
+            "timestamp":        metriques.timestamp,
+            "duree_totale_s":   round(metriques.duree_totale_s, 3),
+            "duree_ag_s":       round(metriques.duree_ag_s, 3),
+            "nb_vehicules":     metriques.nb_vehicules_total,
+            "nb_zones":         metriques.nb_zones,
+            "version":          "2.0",
+            "regroupement_par_wilaya_garanti": True,
+        },
+        "resume": {
+            "nb_camions_complets":    len(camions_complets),
+            "nb_camions_incomplets":  len(camions_incomplets),
+            "nb_depannages":          len(depannages),
+            "nb_vehicules_camion":    sum(len(c.vehicules) for c in camions),
+            "nb_vehicules_depannage": sum(len(d.vehicules) for d in depannages),
+            "cout_total_camions":     sum(c.cout_total for c in camions),
+            "cout_total_depannage":   sum(d.cout_total for d in depannages),
+            "cout_total":             metriques.cout_total,
+            "taux_remplissage_moyen": round(
+                sum(c.taux_remplissage(config.capacite_camion) for c in camions)
+                / len(camions), 3
+            ) if camions else 0,
+            "seuil_depannage": config.seuil_depannage,
+            "seuil_incomplet": config.seuil_incomplet,
+        },
+        "parametres_ag": {
+            "taille_population":    config.ag_taille_population,
+            "nb_generations":       config.ag_nb_generations,
+            "taux_croisement":      config.ag_taux_croisement,
+            "taux_mutation_swap":   config.ag_taux_mutation_swap,
+            "taux_mutation_inv":    config.ag_taux_mutation_inv,
+            "taux_mutation_3opt":   config.ag_taux_mutation_3opt,
+            "taille_tournoi":       config.ag_taille_tournoi,
+            "nb_elites":            config.ag_nb_elites,
+            "nb_restarts":          config.ag_nb_restarts,
+            "chromosome":           "permutation_blocs_wilaya",
+            "croisements":          ["OX", "PMX"],
+            "parallele":            config.ag_parallele,
+        },
+        "statistiques_ag": [
+            {k: v for k, v in s.items() if k != "historique"}  # historique séparé
+            for s in stats_ag
+        ],
+        "historiques_ag": {
+            str(s["id_zone"]): s.get("historique", [])
+            for s in stats_ag
+        },
+        "camions": [
+            {
+                "id":                     c.id,
+                "mode":                   c.mode,
+                "statut_completude":      "incomplet" if c.mode == "camion_incomplet" else "complet",
+                "destination_principale": c.destination_principale,
+                "axe":                    c.axe,
+                "destinations":           sorted(c.destinations_uniques()),
+                "nb_vehicules":           len(c.vehicules),
+                "places_utilisees":       c.places_utilisees,
+                "capacite":               config.capacite_camion,
+                "taux_remplissage":       round(c.taux_remplissage(config.capacite_camion), 2),
+                "cout_total":             c.cout_total,
+                "cout_moyen":             round(c.cout_moyen_par_vehicule()),
+                "vehicules": [
+                    {"id": v.id, "type": v.type,
+                     "destination": v.wilaya_destination, "places": v.places}
+                    for v in c.vehicules
+                ]
+            }
+            for c in camions
+        ],
+        "depannages": [
+            {
+                "id":          d.id,
+                "vehicule":    d.vehicules[0].id,
+                "type":        d.vehicules[0].type,
+                "destination": d.vehicules[0].wilaya_destination,
+                "cout":        d.cout_total,
+            }
+            for d in depannages if d.vehicules
+        ],
+    }
+    with open(chemin, 'w', encoding='utf-8') as f:
+        json.dump(donnees, f, ensure_ascii=False, indent=2)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  10. RAPPORT HTML (optionnel)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def generer_rapport_html(
+    camions: List[Camion],
+    depannages: List[Camion],
+    stats_ag: List[dict],
+    wilayas: Dict[str, Wilaya],
+    config: Config,
+    metriques: MetriquesRun
+) -> str:
+    """
+    Génère un rapport HTML autonome avec tableau de bord interactif.
+    Inclut un graphique d'évolution du coût AG par zone (Canvas).
+    """
+    cout_cam    = sum(c.cout_total for c in camions)
+    cout_dep    = sum(d.cout_total for d in depannages)
+    cout_global = cout_cam + cout_dep
+    taux_moyen  = (
+        sum(c.taux_remplissage(config.capacite_camion) for c in camions) / len(camions)
+        if camions else 0
+    )
+    nb_complets   = sum(1 for c in camions if c.mode == "camion")
+    nb_incomplets = sum(1 for c in camions if c.mode == "camion_incomplet")
+
+    lignes_camions = ""
+    for cam in sorted(camions, key=lambda c: c.cout_total, reverse=True):
+        taux = cam.taux_remplissage(config.capacite_camion)
+        badge = (
+            '<span class="badge incomplet">INCOMPLET</span>'
+            if cam.mode == "camion_incomplet"
+            else '<span class="badge complet">COMPLET</span>'
+        )
+        dests = ", ".join(sorted(cam.destinations_uniques()))
+        lignes_camions += f"""
+        <tr>
+          <td>{cam.id}</td>
+          <td>{badge}</td>
+          <td>{cam.destination_principale}</td>
+          <td>{cam.axe}</td>
+          <td>{dests}</td>
+          <td>{len(cam.vehicules)}</td>
+          <td>
+            <div class="bar-wrap">
+              <div class="bar" style="width:{taux*100:.0f}%"></div>
+              <span>{taux:.0%}</span>
+            </div>
+          </td>
+          <td>{cam.cout_total:,} DA</td>
+        </tr>"""
+
+    lignes_dep = ""
+    for dep in sorted(depannages, key=lambda d: d.cout_total, reverse=True):
+        v = dep.vehicules[0]
+        lignes_dep += f"""
+        <tr>
+          <td>{dep.id}</td>
+          <td>{v.id}</td>
+          <td>{v.type}</td>
+          <td>{v.wilaya_destination}</td>
+          <td>{dep.cout_total:,} DA</td>
+        </tr>"""
+
+    # Données pour le graphique
+    charts_js = ""
+    for s in stats_ag:
+        hist = s.get("historique", [])
+        if len(hist) < 2:
+            continue
+        zone_id = s["id_zone"]
+        labels  = list(range(len(hist)))
+        data    = hist
+        charts_js += f"""
+    (function(){{
+      const ctx = document.getElementById('chart-zone-{zone_id}');
+      if(!ctx) return;
+      const labels = {json.dumps(labels)};
+      const data   = {json.dumps(data)};
+      const canvas = ctx.getContext('2d');
+      const W = ctx.width, H = ctx.height;
+      const pad = 40;
+      const minV = Math.min(...data), maxV = Math.max(...data);
+      const range = maxV - minV || 1;
+      canvas.clearRect(0,0,W,H);
+      canvas.strokeStyle='#334155'; canvas.lineWidth=1;
+      canvas.beginPath(); canvas.moveTo(pad,10); canvas.lineTo(pad,H-pad);
+      canvas.lineTo(W-10,H-pad); canvas.stroke();
+      canvas.strokeStyle='#6366f1'; canvas.lineWidth=2;
+      canvas.beginPath();
+      data.forEach((v,i)=>{{
+        const x = pad + i*(W-pad-10)/Math.max(labels.length-1,1);
+        const y = (H-pad) - (v-minV)/range*(H-pad-10);
+        i===0 ? canvas.moveTo(x,y) : canvas.lineTo(x,y);
+      }});
+      canvas.stroke();
+      canvas.fillStyle='#94a3b8'; canvas.font='11px monospace';
+      canvas.fillText(maxV.toLocaleString()+' DA',pad+2,18);
+      canvas.fillText(minV.toLocaleString()+' DA',pad+2,H-pad-4);
+    }})();"""
+
+    charts_html = ""
+    for s in stats_ag:
+        zone_id = s["id_zone"]
+        ameli   = s.get("amelioration_pct", 0)
+        charts_html += f"""
+      <div class="chart-card">
+        <div class="chart-title">Zone {zone_id} — amélioration {ameli:.1f}%</div>
+        <canvas id="chart-zone-{zone_id}" width="320" height="160"></canvas>
+      </div>"""
+
+    return f"""<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FlexPen AG — Rapport d'affectation</title>
+<style>
+  :root {{
+    --bg: #0f172a; --surface: #1e293b; --border: #334155;
+    --text: #e2e8f0; --muted: #94a3b8; --accent: #6366f1;
+    --green: #22c55e; --amber: #f59e0b; --red: #ef4444;
+  }}
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{ background: var(--bg); color: var(--text);
+          font-family: 'Courier New', monospace; padding: 24px; }}
+  h1 {{ font-size: 1.4rem; color: var(--accent); margin-bottom: 4px; }}
+  .subtitle {{ color: var(--muted); font-size: .85rem; margin-bottom: 24px; }}
+  .kpis {{ display: grid; grid-template-columns: repeat(auto-fill,minmax(160px,1fr));
+           gap: 12px; margin-bottom: 28px; }}
+  .kpi {{ background: var(--surface); border: 1px solid var(--border);
+          border-radius: 8px; padding: 16px; }}
+  .kpi .label {{ font-size: .72rem; color: var(--muted); margin-bottom: 4px; }}
+  .kpi .value {{ font-size: 1.4rem; font-weight: bold; }}
+  .kpi.accent .value {{ color: var(--accent); }}
+  .kpi.green  .value {{ color: var(--green); }}
+  .kpi.amber  .value {{ color: var(--amber); }}
+  .kpi.red    .value {{ color: var(--red); }}
+  table {{ width: 100%; border-collapse: collapse; font-size: .82rem; }}
+  th, td {{ padding: 8px 10px; border-bottom: 1px solid var(--border);
+            text-align: left; }}
+  th {{ color: var(--muted); font-weight: normal; background: var(--surface); }}
+  tr:hover td {{ background: #1e293b99; }}
+  .badge {{ font-size: .7rem; padding: 2px 8px; border-radius: 4px;
+            font-weight: bold; }}
+  .badge.complet   {{ background: #14532d; color: var(--green); }}
+  .badge.incomplet {{ background: #451a03; color: var(--amber); }}
+  .bar-wrap {{ display: flex; align-items: center; gap: 8px; }}
+  .bar-wrap .bar {{ height: 8px; border-radius: 4px;
+                    background: var(--accent); min-width: 2px; }}
+  .section {{ margin-bottom: 32px; }}
+  .section-title {{ color: var(--accent); font-size: .9rem;
+                    border-bottom: 1px solid var(--border);
+                    padding-bottom: 6px; margin-bottom: 14px; }}
+  .charts {{ display: flex; flex-wrap: wrap; gap: 16px; }}
+  .chart-card {{ background: var(--surface); border: 1px solid var(--border);
+                 border-radius: 8px; padding: 12px; }}
+  .chart-title {{ font-size: .75rem; color: var(--muted); margin-bottom: 8px; }}
+  canvas {{ display: block; }}
+</style>
+</head>
+<body>
+<h1>🚛 FlexPen Oran — Plan d'affectation AG</h1>
+<div class="subtitle">Généré le {metriques.timestamp} · Durée : {metriques.duree_totale_s:.1f}s · Regroupement par wilaya garanti</div>
+
+<div class="kpis">
+  <div class="kpi accent"><div class="label">Coût total</div><div class="value">{cout_global:,} DA</div></div>
+  <div class="kpi green"><div class="label">Camions complets</div><div class="value">{nb_complets}</div></div>
+  <div class="kpi amber"><div class="label">Camions incomplets</div><div class="value">{nb_incomplets}</div></div>
+  <div class="kpi red"><div class="label">Dépannages</div><div class="value">{len(depannages)}</div></div>
+  <div class="kpi"><div class="label">Remplissage moyen</div><div class="value">{taux_moyen:.0%}</div></div>
+  <div class="kpi"><div class="label">Véhicules total</div><div class="value">{metriques.nb_vehicules_total}</div></div>
+  <div class="kpi"><div class="label">Coût camions</div><div class="value">{cout_cam:,} DA</div></div>
+  <div class="kpi"><div class="label">Coût dépannages</div><div class="value">{cout_dep:,} DA</div></div>
+</div>
+
+<div class="section">
+  <div class="section-title">ÉVOLUTION DU COÛT PAR ZONE (AG)</div>
+  <div class="charts">{charts_html}</div>
+</div>
+
+<div class="section">
+  <div class="section-title">CAMIONS</div>
+  <table>
+    <thead><tr>
+      <th>ID</th><th>Statut</th><th>Destination principale</th><th>Axe</th>
+      <th>Destinations</th><th>Véhicules</th><th>Remplissage</th><th>Coût</th>
+    </tr></thead>
+    <tbody>{lignes_camions}</tbody>
+  </table>
+</div>
+
+{"<div class='section'><div class='section-title'>DEPANNAGES INDIVIDUELS</div><table><thead><tr><th>ID dép.</th><th>Véhicule</th><th>Type</th><th>Destination</th><th>Coût</th></tr></thead><tbody>" + lignes_dep + "</tbody></table></div>" if depannages else ""}
+
+<script>
+window.addEventListener('load', function() {{
+  {charts_js}
+}});
+</script>
+</body>
+</html>"""
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  11. POINT D'ENTRÉE PRINCIPAL
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def executer(config: Config) -> str:
+    t_debut = time.time()
+    clr     = Couleurs(config.couleurs)
+    logger  = creer_logger(config.verbose, config.fichier_log)
+    metriques = MetriquesRun(timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+
+    toutes_recos: List[Recommandation] = []
+    toutes_stats_ag: List[dict] = []
+
+    print(f"\n{'='*65}")
+    print(f"  OPTIMISATION TRANSPORT - Algorithme Genetique v2 - FlexPen Oran")
+    print(f"  Chromosome = blocs-wilaya | OX+PMX | Mutation 3-opt | Cache fitness")
+    print(f"{'='*65}\n")
+
+    # ── Validation de la config ──
+    erreurs_config = config.valider()
+    if erreurs_config:
+        print("  ERREURS DE CONFIGURATION :")
+        for e in erreurs_config:
+            print(f"    • {e}")
+        return ""
+
+    # ── Vérification des fichiers ──
+    if not all([
+        verifier_fichier(config.fichier_couts,     "Grille des coûts"),
+        verifier_fichier(config.fichier_distances, "Matrice des distances"),
+        verifier_fichier(config.fichier_demande,   "Demande quotidienne"),
+    ]):
+        print(f"\n  Arrêt : fichier(s) manquant(s).")
+        return ""
+
+    # ── Validation des CSV ──
+    print("  Validation des données CSV...")
+    wilayas_tmp = charger_couts(config.fichier_couts)
+    err_couts = valider_csv_couts(config.fichier_couts)
+    err_dist  = valider_csv_distances(config.fichier_distances, set(wilayas_tmp.keys()))
+    erreurs_csv = err_couts + err_dist
+    if erreurs_csv:
+        print("  AVERTISSEMENTS CSV :")
+        for e in erreurs_csv:
+            print(f"    ⚠ {e}")
+    else:
+        print("    ✓ Données CSV valides")
+
+    # ── Chargement ──
+    print(f"\n  Chargement des données...")
+    wilayas   = charger_couts(config.fichier_couts)
+    distances = charger_distances(config.fichier_distances)
+    vehicules, recos_load = charger_demande(config.fichier_demande, config, wilayas)
+    toutes_recos.extend(recos_load)
+
+    metriques.nb_vehicules_total = len(vehicules)
+    print(f"    → {len(wilayas)} wilayas  |  {len(vehicules)} véhicules")
+
+    if not vehicules:
+        print(f"\n  Aucun véhicule à expédier.")
+        return ""
+
+    # ── Phase 1 ──
+    print(f"\n  Phase 1 — Zonage par axe routier (seuil = {config.seuil_proximite_km} km)...")
+    vehs_par_zone, recos_p1 = phase1_zonage(vehicules, wilayas, distances, config)
+    toutes_recos.extend(recos_p1)
+    metriques.nb_zones = len(vehs_par_zone)
+    print(f"    → {len(vehs_par_zone)} zone(s)")
+
+    if config.verbose:
+        for zid, liste in vehs_par_zone.items():
+            blocs_info = construire_blocs(liste, wilayas)
+            dests = sorted(b.wilaya for b in blocs_info)
+            print(f"      Zone {zid} : {len(liste)} veh. | "
+                  f"{len(blocs_info)} wilaya(s) → {', '.join(dests)}")
+
+    # ── Phase 2 ──
+    mode_par = "parallèle" if config.ag_parallele else "séquentiel"
+    print(
+        f"\n  Phase 2 — AG sur blocs-wilaya "
+        f"(pop={config.ag_taille_population}, gen={config.ag_nb_generations}, "
+        f"mode={mode_par})..."
+    )
+    t_ag = time.time()
+    camions, recos_p2, stats_ag = phase2_ag(
+        vehs_par_zone, wilayas, distances, config, clr
+    )
+    metriques.duree_ag_s = time.time() - t_ag
+    toutes_recos.extend(recos_p2)
+    toutes_stats_ag.extend(stats_ag)
+    print(f"\n    → {len(camions)} camion(s)  |  Durée AG : {metriques.duree_ag_s:.2f}s")
+
+    # ── Vérification regroupement ──
+    if config.verbose:
+        wilaya_camions: Dict[str, Set[str]] = {}
+        for cam in camions:
+            for v in cam.vehicules:
+                wilaya_camions.setdefault(v.wilaya_destination, set()).add(cam.id)
+        debordements = {w: ids for w, ids in wilaya_camions.items() if len(ids) > 1}
+        if debordements:
+            print(f"\n    ⚠ Débordements capacité (wilaya sur plusieurs camions) :")
+            for wilaya, cam_ids in debordements.items():
+                total_veh = sum(
+                    1 for cam in camions
+                    for v in cam.vehicules if v.wilaya_destination == wilaya
+                )
+                print(f"      {wilaya} : {total_veh} veh. → {sorted(cam_ids)}")
+        else:
+            print(f"    ✓ Toutes les wilayas sont regroupées dans 1 seul camion.")
+
+    # ── Phase 3 ──
+    print(
+        f"\n  Phase 3 — Classification : "
+        f"dépannage ≤{config.seuil_depannage} | "
+        f"incomplet 3-{config.seuil_incomplet} | "
+        f"complet >{config.seuil_incomplet}..."
+    )
+    camions_finaux, depannages, recos_p3 = phase3_optimisation(camions, wilayas, config)
+    toutes_recos.extend(recos_p3)
+
+    nb_complets   = sum(1 for c in camions_finaux if c.mode == "camion")
+    nb_incomplets = sum(1 for c in camions_finaux if c.mode == "camion_incomplet")
+    cout_total = (
+        sum(c.cout_total for c in camions_finaux)
+        + sum(d.cout_total for d in depannages)
+    )
+    metriques.cout_total = cout_total
+
+    print(
+        f"    → {nb_complets} complet(s)  |  "
+        f"{nb_incomplets} incomplet(s)  |  "
+        f"{len(depannages)} dépannage(s)"
+    )
+
+    print(f"\n  {'─'*45}")
+    print(f"  COÛT TOTAL : {cout_total:>14,} DA")
+    print(f"  {'─'*45}")
+
+    # ── Exports ──
+    os.makedirs(config.dossier_sortie, exist_ok=True)
+    metriques.duree_totale_s = time.time() - t_debut
+
+    rapport = generer_rapport(
+        camions_finaux, depannages, toutes_recos, toutes_stats_ag,
+        len(vehicules), wilayas, config, metriques
+    )
+
+    ch_txt  = os.path.join(config.dossier_sortie, "rapport_affectation.txt")
+    ch_csv  = os.path.join(config.dossier_sortie, "plan_affectation.csv")
+    ch_json = os.path.join(config.dossier_sortie, "plan_affectation.json")
+
+    with open(ch_txt, 'w', encoding='utf-8') as f:
+        f.write(rapport)
+    exporter_csv(camions_finaux, depannages, wilayas, ch_csv)
+    exporter_json(camions_finaux, depannages, wilayas, config,
+                  toutes_stats_ag, metriques, ch_json)
+
+    print(f"\n  → Rapport TXT  : {ch_txt}")
+    print(f"  → Export CSV   : {ch_csv}")
+    print(f"  → Export JSON  : {ch_json}")
+
+    if config.export_html:
+        ch_html = os.path.join(config.dossier_sortie, "rapport_affectation.html")
+        html = generer_rapport_html(
+            camions_finaux, depannages, toutes_stats_ag, wilayas, config, metriques
+        )
+        with open(ch_html, 'w', encoding='utf-8') as f:
+            f.write(html)
+        print(f"  → Rapport HTML : {ch_html}")
+
+    nb_a = sum(1 for r in toutes_recos if r.type == "alerte")
+    nb_s = sum(1 for r in toutes_recos if r.type == "suggestion")
+    print(
+        f"\n  {len(toutes_recos)} recommandation(s) : "
+        f"{nb_a} alerte(s), {nb_s} suggestion(s)\n"
+    )
+
+    return rapport
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  12. ARGUMENTS CLI
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def parse_arguments() -> Config:
+    p = argparse.ArgumentParser(
+        description="Optimisation transport FlexPen - AG v2 sur blocs-wilaya",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Exemples :
+  python optimisation_ag.py
+  python optimisation_ag.py --demande data/demande_lundi.csv
+  python optimisation_ag.py --pop 200 --gen 500
+  python optimisation_ag.py --seuil-dep 2 --seuil-inc 5
+  python optimisation_ag.py --no-verbose --graine 123
+  python optimisation_ag.py --html --log resultats/run.log
+  python optimisation_ag.py --no-parallele  # mode séquentiel zones
+        """
+    )
+    # Fichiers
+    p.add_argument("--distances",  default="data/distances.csv")
+    p.add_argument("--couts",      default="data/couts.csv")
+    p.add_argument("--demande",    default="data/demande.csv")
+    p.add_argument("--sortie",     default="resultats")
+    # Paramètres métier
+    p.add_argument("--capacite",   type=int,   default=56)
+    p.add_argument("--seuil",      type=int,   default=80)
+    p.add_argument("--seuil-dep",  type=int,   default=2)
+    p.add_argument("--seuil-inc",  type=int,   default=5)
+    p.add_argument("--max-dest",   type=int,   default=3)
+    # AG
+    p.add_argument("--pop",        type=int,   default=150)
+    p.add_argument("--gen",        type=int,   default=400)
+    p.add_argument("--elites",     type=int,   default=10)
+    p.add_argument("--stagnation", type=int,   default=80)
+    p.add_argument("--restarts",   type=int,   default=3)
+    p.add_argument("--graine",     type=int,   default=42)
+    p.add_argument("--mut-3opt",   type=float, default=0.05)
+    p.add_argument("--workers",    type=int,   default=4)
+    # Flags
+    p.add_argument("--no-verbose",  action="store_true")
+    p.add_argument("--no-couleurs", action="store_true")
+    p.add_argument("--no-parallele", action="store_true")
+    p.add_argument("--html",         action="store_true",
+                   help="Générer un rapport HTML interactif")
+    p.add_argument("--log",          default=None,
+                   help="Chemin vers le fichier de log (optionnel)")
+
+    a = p.parse_args()
+    return Config(
+        fichier_distances           = a.distances,
+        fichier_couts               = a.couts,
+        fichier_demande             = a.demande,
+        dossier_sortie              = a.sortie,
+        capacite_camion             = a.capacite,
+        seuil_proximite_km          = a.seuil,
+        seuil_depannage             = a.seuil_dep,
+        seuil_incomplet             = a.seuil_inc,
+        max_destinations_par_camion = a.max_dest,
+        ag_taille_population        = a.pop,
+        ag_nb_generations           = a.gen,
+        ag_nb_elites                = a.elites,
+        ag_stagnation_max           = a.stagnation,
+        ag_nb_restarts              = a.restarts,
+        ag_graine                   = a.graine,
+        ag_taux_mutation_3opt       = a.mut_3opt,
+        ag_parallele                = not a.no_parallele,
+        ag_nb_workers               = a.workers,
+        verbose                     = not a.no_verbose,
+        couleurs                    = not a.no_couleurs,
+        export_html                 = a.html,
+        fichier_log                 = a.log,
+    )
+
+
+if __name__ == "__main__":
+    os.chdir(os.path.dirname(os.path.abspath(__file__)))
+    executer(parse_arguments())
